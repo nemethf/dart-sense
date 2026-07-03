@@ -18,6 +18,7 @@ All settings are configured IN THE GUI (no command-line params):
     - Images folder (Browse) - searched recursively, incl. subfolders
     - Number of random images to sample (default 10)
     - YOLO confidence, weights file, display size, random seed
+    - Optional image preprocessing (checkbox + method dropdown)
 
 Change any setting, then press "Load / Re-run" to re-sample and re-process.
 "Save settings" writes them to score_images_gui_settings.json and they are
@@ -56,7 +57,15 @@ DEFAULT_SETTINGS = {
     'display_size': 560,
     'num': 10,
     'seed': '',  # blank = random each run
+    'preprocess': False,
+    'noise_type': 'Gaussian blur',
+    'intensity': 3,
+    'geometry': '',       # blank = let Tk size the window
+    'show_grid': False,   # "Show all steps" view
 }
+
+NOISE_METHODS = ['Gaussian blur', 'Median blur', 'Bilateral', 'Non-local means',
+                 'Sharpen', 'CLAHE', 'Grayscale', 'Histogram equalize']
 
 
 def load_settings():
@@ -93,6 +102,13 @@ class ScoreViewer:
         self.root = Tk()
         self.root.title("Dart Sense - step-by-step image scorer")
         self.root.minsize(640, 600)
+        geo = self.settings.get('geometry')
+        if geo:
+            try:
+                self.root.geometry(geo)
+            except Exception:
+                pass
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.columnconfigure(0, weight=1)
         self.root.rowconfigure(0, weight=1)
 
@@ -111,6 +127,9 @@ class ScoreViewer:
         self.var_disp = StringVar(value=str(self.settings['display_size']))
         self.var_num = StringVar(value=str(self.settings['num']))
         self.var_seed = StringVar(value=str(self.settings['seed']))
+        self.var_preprocess = BooleanVar(value=bool(self.settings['preprocess']))
+        self.var_noise = StringVar(value=str(self.settings['noise_type']))
+        self.var_intensity = IntVar(value=int(self.settings['intensity']))
 
         ttk.Label(s, text="Images folder:").grid(row=0, column=0, sticky=W, pady=2)
         ttk.Entry(s, textvariable=self.var_dir, width=46).grid(row=0, column=1, columnspan=3, sticky=(W, E), padx=4)
@@ -130,8 +149,20 @@ class ScoreViewer:
         ttk.Label(s, text="Seed (blank=random):").grid(row=3, column=2, sticky=E, padx=4)
         ttk.Entry(s, textvariable=self.var_seed, width=8).grid(row=3, column=3, sticky=W, padx=4)
 
+        ttk.Checkbutton(s, text="Preprocess image",
+                        variable=self.var_preprocess).grid(row=4, column=0, sticky=W, pady=2)
+        ttk.Label(s, text="Method:").grid(row=4, column=2, sticky=E, padx=4)
+        ttk.Combobox(s, textvariable=self.var_noise, width=16, state='readonly',
+                     values=NOISE_METHODS).grid(row=4, column=3, sticky=W, padx=4)
+
+        ttk.Label(s, text="Intensity:").grid(row=5, column=0, sticky=W, pady=2)
+        ttk.Scale(s, from_=1, to=10, orient=HORIZONTAL, variable=self.var_intensity,
+                  command=lambda v: self.var_intensity.set(int(float(v)))).grid(
+                      row=5, column=1, columnspan=2, sticky=(W, E), padx=4)
+        ttk.Label(s, textvariable=self.var_intensity, width=3).grid(row=5, column=3, sticky=W, padx=4)
+
         btns = ttk.Frame(s)
-        btns.grid(row=4, column=0, columnspan=5, pady=(8, 0))
+        btns.grid(row=6, column=0, columnspan=5, pady=(8, 0))
         ttk.Button(btns, text="Load / Re-run", command=self.run).grid(row=0, column=0, padx=6)
         ttk.Button(btns, text="Save settings", command=self.save_settings).grid(row=0, column=1, padx=6)
 
@@ -156,7 +187,7 @@ class ScoreViewer:
         self.step_counter = ttk.Label(step_nav, font=('Helvetica', 10))
         self.step_counter.grid(row=0, column=1, padx=12)
         ttk.Button(step_nav, text="Step >", command=self.next_step).grid(row=0, column=2, padx=6)
-        self.var_grid = BooleanVar(value=False)
+        self.var_grid = BooleanVar(value=bool(self.settings.get('show_grid', False)))
         ttk.Checkbutton(step_nav, text="Show all steps (2x3)",
                         variable=self.var_grid,
                         command=self.render).grid(row=0, column=3, padx=12)
@@ -172,7 +203,7 @@ class ScoreViewer:
         self.root.bind('<Right>', lambda e: self.next_step())
         self.root.bind('<Up>', lambda e: self.prev_image())
         self.root.bind('<Down>', lambda e: self.next_image())
-        self.root.bind('<Escape>', lambda e: self.root.quit())
+        self.root.bind('<Escape>', lambda e: self._on_close())
 
     def _browse_dir(self):
         d = filedialog.askdirectory(initialdir=self.var_dir.get() or '.')
@@ -196,6 +227,11 @@ class ScoreViewer:
                 'display_size': int(self.var_disp.get()),
                 'num': int(self.var_num.get()),
                 'seed': self.var_seed.get().strip(),
+                'preprocess': self.var_preprocess.get(),
+                'noise_type': self.var_noise.get(),
+                'intensity': int(self.var_intensity.get()),
+                'geometry': self.root.geometry(),
+                'show_grid': self.var_grid.get(),
             }
         except ValueError:
             messagebox.showerror("Invalid input",
@@ -212,6 +248,42 @@ class ScoreViewer:
             messagebox.showinfo("Saved", f"Settings saved to:\n{SETTINGS_FILE}")
         except OSError as e:
             messagebox.showerror("Save failed", str(e))
+
+    def _on_close(self):
+        """Persist everything (incl. window geometry) silently, then quit."""
+        try:
+            self.settings.update({
+                'images_dir': self.var_dir.get(),
+                'weights': self.var_weights.get(),
+                'conf': self._safe_float(self.var_conf.get(), self.settings['conf']),
+                'display_size': self._safe_int(self.var_disp.get(), self.settings['display_size']),
+                'num': self._safe_int(self.var_num.get(), self.settings['num']),
+                'seed': self.var_seed.get().strip(),
+                'preprocess': self.var_preprocess.get(),
+                'noise_type': self.var_noise.get(),
+                'intensity': int(self.var_intensity.get()),
+                'geometry': self.root.geometry(),
+                'show_grid': self.var_grid.get(),
+            })
+            with open(SETTINGS_FILE, 'w') as f:
+                json.dump(self.settings, f, indent=2)
+        except Exception:
+            pass  # never block exit on a save error
+        self.root.destroy()
+
+    @staticmethod
+    def _safe_float(v, fallback):
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return fallback
+
+    @staticmethod
+    def _safe_int(v, fallback):
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            return fallback
 
     # ---------- load / re-run ----------
     def run(self):
@@ -284,6 +356,40 @@ class ScoreViewer:
         x0, y0 = (w - size) // 2, (h - size) // 2
         return img[y0:y0 + size, x0:x0 + size], (x0, y0), size
 
+    def _preprocess(self, img):
+        """Apply the selected preprocessing method, scaled by intensity (1-10).
+        Always returns 3-channel BGR."""
+        if not self.settings.get('preprocess'):
+            return img
+        t = self.settings.get('noise_type')
+        n = max(1, min(10, int(self.settings.get('intensity', 3))))
+        k = 2 * n + 1  # odd kernel size: 3..21
+        if t == 'Gaussian blur':
+            return cv2.GaussianBlur(img, (k, k), 0)
+        if t == 'Median blur':
+            return cv2.medianBlur(img, k)
+        if t == 'Bilateral':
+            return cv2.bilateralFilter(img, k, n * 15, n * 15)
+        if t == 'Non-local means':
+            return cv2.fastNlMeansDenoisingColored(img, None, n * 2, n * 2, 7, 21)
+        if t == 'Sharpen':
+            a = n / 5.0  # blend strength
+            blur = cv2.GaussianBlur(img, (3, 3), 0)
+            return cv2.addWeighted(img, 1 + a, blur, -a, 0)
+        if t == 'CLAHE':
+            lab = cv2.cvtColor(img, cv2.COLOR_BGR2LAB)
+            l, a, b = cv2.split(lab)
+            l = cv2.createCLAHE(clipLimit=float(n), tileGridSize=(8, 8)).apply(l)
+            return cv2.cvtColor(cv2.merge((l, a, b)), cv2.COLOR_LAB2BGR)
+        if t == 'Grayscale':
+            g = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+            return cv2.cvtColor(g, cv2.COLOR_GRAY2BGR)
+        if t == 'Histogram equalize':
+            ycc = cv2.cvtColor(img, cv2.COLOR_BGR2YCrCb)
+            ycc[:, :, 0] = cv2.equalizeHist(ycc[:, :, 0])
+            return cv2.cvtColor(ycc, cv2.COLOR_YCrCb2BGR)
+        return img
+
     def _draw_board_outline(self, img):
         ds = self.display_size
         radii = self.predict.scoring_radii * ds
@@ -319,8 +425,14 @@ class ScoreViewer:
         if img is None:
             return [("could not read image", None)], ""
 
-        # STEP 1: original
-        steps.append(("1. Original image", self._fit(img)))
+        # Preprocess the ORIGINAL image up front; every later step inherits it.
+        img = self._preprocess(img)
+
+        # STEP 1: original (preprocessed if enabled)
+        step1_title = "1. Original image"
+        if self.settings.get('preprocess'):
+            step1_title += f" + {self.settings.get('noise_type')} (x{self.settings.get('intensity')})"
+        steps.append((step1_title, self._fit(img)))
 
         # STEP 2: centre square crop
         crop, crop_start, crop_size = self._centre_square_crop(img)

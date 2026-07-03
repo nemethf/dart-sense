@@ -1,0 +1,13 @@
+{
+  "images_dir": "C:\\Temp\\Dart Data\\cropped_images\\800",
+  "weights": "weights.pt",
+  "conf": 0.5,
+  "display_size": 560,
+  "num": 10,
+  "seed": "",
+  "preprocess": true,
+  "noise_type": "Sharpen",
+  "intensity": 4,
+  "geometry": "1920x954+1+44",
+  "show_grid": true
+}
