@@ -29,6 +29,33 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_WEIGHTS = os.path.join(HERE, 'models', 'dart_yolo_800_fp16.onnx')
 
 
+class ToolTip:
+    """Small hover tooltip, since ttk has no built-in one."""
+
+    def __init__(self, widget, text):
+        self.widget = widget
+        self.text = text
+        self.tipwindow = None
+        widget.bind("<Enter>", self.show)
+        widget.bind("<Leave>", self.hide)
+
+    def show(self, event=None):
+        if self.tipwindow or not self.text:
+            return
+        x = self.widget.winfo_rootx() + 20
+        y = self.widget.winfo_rooty() + self.widget.winfo_height() + 5
+        self.tipwindow = tw = Toplevel(self.widget)
+        tw.wm_overrideredirect(True)
+        tw.wm_geometry(f"+{x}+{y}")
+        Label(tw, text=self.text, justify=LEFT, background="#ffffe0",
+              relief=SOLID, borderwidth=1, font=("Helvetica", 9)).pack(ipadx=4, ipady=2)
+
+    def hide(self, event=None):
+        if self.tipwindow:
+            self.tipwindow.destroy()
+            self.tipwindow = None
+
+
 class GUI:
     def __init__(self):
         self.video_processing = VideoProcessing(DEFAULT_WEIGHTS)
@@ -91,6 +118,10 @@ class GUI:
         self.calibration_conf = DoubleVar(self.menu_frame, self.video_processing.predict.calibration_conf)
         calibration_conf_entry = ttk.Entry(self.menu_frame, width=7, textvariable=self.calibration_conf)
         calibration_conf_entry.grid(column=2, row=8, sticky=(W, E))
+        ToolTip(calibration_conf_entry, "Minimum detection confidence (0-1) required to trust a\n"
+                                         "calibration marker. Live camera feeds tend to score lower\n"
+                                         "than the training images - if the canvas stays blank once\n"
+                                         "the game starts, try lowering this (e.g. 0.6-0.7).")
 
         def _start_game():
             self.video_processing.predict.calibration_conf = self.calibration_conf.get()
@@ -195,27 +226,40 @@ class GUI:
             original_button.grid(column=7, row=2, sticky=W)
             transform_button.grid(column=7, row=3, sticky=W)
             live_button.grid(column=7, row=4, sticky=W)
+            ToolTip(original_button, "Show the raw camera view (shortcut: d cycles views)")
+            ToolTip(transform_button, "Show the board warped to a flat, top-down view")
+            ToolTip(live_button, "Show raw model detections and confidence scores, for debugging")
 
             self.fps_label = ttk.Label(self.mainframe)
             self.fps_label.grid(column=7, row=self.scorer.num_players + 4, sticky=W)
 
             prediction_button = ttk.Checkbutton(self.mainframe, text="Predictions", variable=self.display_predictions, underline=0)
             prediction_button.grid(column=1, row=self.scorer.num_players + 4, columnspan=2, sticky=W)
+            ToolTip(prediction_button, "Toggle the dart/calibration marker overlay circles (shortcut: p)")
 
             labels_button = ttk.Checkbutton(self.mainframe, text="Labels", underline=0, variable=self.display_labels)
             labels_button.grid(column=2, row=self.scorer.num_players + 4, columnspan=2, sticky=W)
+            ToolTip(labels_button, "Toggle score/confidence text labels next to each marker (shortcut: l)")
 
         # add button for allowing user to add a dart that hasn't been detected
         add_button = ttk.Button(self.mainframe, text="Add dart", underline=0, command=lambda: self.video_processing.dart_coords_in_visit.append([0.5, 0.5]) if len(self.video_processing.dart_coords_in_visit) < 3 else None)
         add_button.grid(column=6, row=1, sticky=W)
+        ToolTip(add_button, "Manually add a dart that wasn't detected automatically,\n"
+                             "at the board centre - then drag it into place (shortcut: a)")
 
         # add button for committing score, in event of bounce-outs
         commit_button = ttk.Button(self.mainframe, text="Commit score", underline=0, command=lambda: setattr(self.video_processing, 'wait_for_dart_removal', True))
         commit_button.grid(column=6, row=2, sticky=W)
+        ToolTip(commit_button, "Score the current visit now, even with fewer than 3 darts.\n"
+                                "Use this for bounce-outs, where a dart won't be detected\n"
+                                "because it fell off the board (shortcut: Enter)")
 
         # button for saving image and labels in YOLO format
         save_button = ttk.Button(self.mainframe, text="Save data", underline=0, command=self.save_data)
         save_button.grid(column=6, row=3, sticky=W)
+        ToolTip(save_button, "Save this frame and its detected dart/calibration positions\n"
+                              "as YOLO-format training data, in data/images and data/labels\n"
+                              "(shortcut: s)")
         # assign key bindings for buttons
         self.root.bind('<Escape>', lambda e: self.root.quit())
         self.root.bind('d', lambda e: transform_button.invoke() if self.display_type.get() == 'imageplane' else original_button.invoke() if self.display_type.get() == 'live' else live_button.invoke())
