@@ -44,6 +44,7 @@ def parse_args():
     parser.add_argument('--ip', default='192.168.0.56:8080', help='webcam IP:port, e.g. from the IP Webcam app (default: %(default)s)')
     parser.add_argument('--demo-mode', action=argparse.BooleanOptionalAction, default=False, help='demo mode: smaller canvas, no debug controls (default: %(default)s)')
     parser.add_argument('--calibration-conf', type=float, default=None, help='minimum confidence to trust a calibration marker; live feeds often need this lower than the 0.85 default, try 0.6-0.7 (default: GetScores default / DART_CALIBRATION_CONF env var)')
+    parser.add_argument('--max-fps', type=float, default=0, help='cap how fast frames are pulled from the webcam, 0 = unlimited (default: %(default)s)')
 
     # model settings - not shown in the menu, only available via CLI
     parser.add_argument('--weights', default=DEFAULT_WEIGHTS, help='path to the ONNX model (default: %(default)s)')
@@ -83,7 +84,7 @@ class ToolTip:
 class GUI:
     def __init__(self, args=None):
         self.args = args or parse_args()
-        self.video_processing = VideoProcessing(self.args.weights, imgsz=self.args.imgsz, conf=self.args.conf, calibration_conf=self.args.calibration_conf)
+        self.video_processing = VideoProcessing(self.args.weights, imgsz=self.args.imgsz, conf=self.args.conf, calibration_conf=self.args.calibration_conf, max_fps=self.args.max_fps)
         self.predict = GetScores()
 
         self.root = Tk()
@@ -148,8 +149,19 @@ class GUI:
                                          "than the training images - if the canvas stays blank once\n"
                                          "the game starts, try lowering this (e.g. 0.6-0.7).")
 
+        # cap on how fast frames are pulled from the webcam
+        ttk.Label(self.menu_frame, text="Max FPS:").grid(column=1, row=9, sticky=W)
+        self.max_fps = DoubleVar(self.menu_frame, self.video_processing.max_fps or 0)
+        max_fps_entry = ttk.Entry(self.menu_frame, width=7, textvariable=self.max_fps)
+        max_fps_entry.grid(column=2, row=9, sticky=(W, E))
+        ToolTip(max_fps_entry, "Maximum rate to pull frames from the webcam. 0 = unlimited\n"
+                                "(as fast as the source provides them and inference allows).\n"
+                                "Lower this to reduce CPU/network load if scoring doesn't\n"
+                                "need every frame.")
+
         def _start_game():
             self.video_processing.predict.calibration_conf = self.calibration_conf.get()
+            self.video_processing.max_fps = self.max_fps.get()
             self.scorer = GameLogic(self.game_type.get(), [player.get() for player in self.player_names], self.starting_score.get(), self.legs.get(), self.call_scores.get())
             self._game_screen()
             self.video_processing.start(self, self.ip.get(), self.scorer)
@@ -180,7 +192,7 @@ class GUI:
 
         # create button to allow user to add player names
         add_player_names_button = ttk.Button(self.menu_frame, text="Next", command=update_player_names)
-        add_player_names_button.grid(column=2, row=9, sticky=W, columnspan=2)
+        add_player_names_button.grid(column=2, row=10, sticky=W, columnspan=2)
         self.root.bind("<Return>", lambda e: add_player_names_button.invoke())
         self.root.mainloop()
 

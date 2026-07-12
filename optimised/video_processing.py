@@ -23,10 +23,11 @@ import time
 
 
 class VideoProcessing:
-    def __init__(self, model_path="models/dart_yolo_800_fp16.onnx", imgsz=800, conf=0.5, calibration_conf=None):
+    def __init__(self, model_path="models/dart_yolo_800_fp16.onnx", imgsz=800, conf=0.5, calibration_conf=None, max_fps=None):
         self.model = OnnxYolo(model_path, imgsz=imgsz)
         self.conf = conf
         self.predict = GetScores(model_path, calibration_conf=calibration_conf)
+        self.max_fps = max_fps  # None/0 = pull frames as fast as the source provides them
 
     def _distance(self, coord1, coord2):
         return np.sqrt(np.sum((coord1 - coord2) ** 2))
@@ -127,6 +128,9 @@ class VideoProcessing:
         last_wait_log = 0.0
         wait_log_interval = 1.0  # seconds between "still waiting" log messages
 
+        min_frame_interval = 1.0 / self.max_fps if self.max_fps else 0.0
+        last_frame_time = 0.0
+
         print(f'Connecting to video source: {source}')
         cap = cv2.VideoCapture(0 if source == 'webcam' else f'http://{source}/video')
         print(f'Waiting for calibration (confidence threshold: {self.predict.calibration_conf})...')
@@ -134,6 +138,12 @@ class VideoProcessing:
         while cap.isOpened():
             if self.game_over:
                 break
+
+            if min_frame_interval > 0:
+                elapsed = time.time() - last_frame_time
+                if elapsed < min_frame_interval:
+                    time.sleep(min_frame_interval - elapsed)
+            last_frame_time = time.time()
 
             ret, frame = cap.read()
             if not ret:
