@@ -1,9 +1,17 @@
+import os
 import cv2
 import numpy as np
 
 class GetScores():
-    def __init__(self, model_dir="weights.pt"):
+    def __init__(self, model_dir="weights.pt", calibration_conf=None):
         self.model_dir = model_dir
+        # confidence a calibration marker detection must clear to be trusted;
+        # tunable per-device since live camera feeds tend to score lower than
+        # the clean training images (DART_CALIBRATION_CONF env var, or pass
+        # calibration_conf= explicitly).
+        if calibration_conf is None:
+            calibration_conf = float(os.environ.get('DART_CALIBRATION_CONF', 0.85))
+        self.calibration_conf = calibration_conf
 
         self.class_names = {0: '20', 1: '3', 2: '11', 3: '6', 4: 'dart'}
         
@@ -65,7 +73,7 @@ class GetScores():
             elif classes[i] == 4:
                 continue
             else:
-                if conf[i] < 0.85:
+                if conf[i] < self.calibration_conf:
                     continue
                 calibration_i = int(classes[i].item())
                 if calibration_i > 4:

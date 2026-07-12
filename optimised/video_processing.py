@@ -1,0 +1,173 @@
+"""
+video_processing.py (optimised)
+
+Same live-video pipeline as the repo root's video_processing.py, but backed
+by OnnxYolo instead of ultralytics/torch. ultralytics' `model(source,
+stream=True)` opens the video source and runs the letterboxed forward pass
+itself; OnnxYolo doesn't, so this version owns a plain cv2.VideoCapture loop
+and does the centre-square-crop (see optimised/score_images_gui.py) before
+each forward pass, matching what the ONNX models were exported/benchmarked
+for.
+
+Because the crop happens before inference (rather than after, as in the
+torch version), predictions come back already expressed in crop-relative
+coordinates - no resolution/crop_start adjustment step is needed.
+"""
+
+from get_scores import GetScores
+from onnx_yolo import OnnxYolo
+
+import numpy as np
+import cv2
+import time
+
+
+class VideoProcessing:
+    def __init__(self, model_path="models/dart_yolo_800_fp16.onnx", imgsz=800, conf=0.5, calibration_conf=None):
+        self.model = OnnxYolo(model_path, imgsz=imgsz)
+        self.conf = conf
+        self.predict = GetScores(model_path, calibration_conf=calibration_conf)
+
+    def _distance(self, coord1, coord2):
+        return np.sqrt(np.sum((coord1 - coord2) ** 2))
+
+    def _assess_visit(self, darts):
+        darts = [dart for dart in darts if dart != '']
+        score = 0
+        for dart in darts:
+            score += self.scorer.get_score_for_dart(dart)
+
+        remaining = self.scorer.scores[self.scorer.current_player] - score
+
+        if remaining <= 1 or len(darts) == 3:
+            if self.wait_for_dart_removal == False:
+                self.scorer.read_score(score)
+
+            self.wait_for_dart_removal = True
+        else:
+            self.wait_for_dart_removal = False
+
+        if (remaining == 0 and darts[-1][0] != 'D') or remaining == 1 or remaining < 0:
+            remaining = 'BUST'
+
+        return score, remaining
+
+    def _commit_score(self):
+        self.scorer.commit_score([dart for dart in self.darts_in_visit if dart != ''])
+        self.dart_coords_in_visit, self.darts_in_visit = [], [''] * 3
+        self.user_calibration = -np.ones((6, 2))
+        self.wait_for_dart_removal = False
+        self.pred_queue = -np.ones((5, 3, 2))
+        self.pred_queue_count = 0
+
+    def _centre_square_crop(self, frame):
+        h, w = frame.shape[:2]
+        size = min(h, w)
+        x0, y0 = (w - size) // 2, (h - size) // 2
+        return frame[y0:y0 + size, x0:x0 + size], np.array((x0, y0), dtype=np.float64), size
+
+    def _process_predictions(self, transformed_dart_coords, repeat_threshold):
+        if len(transformed_dart_coords) == 0:
+            self.pred_queue[self.pred_queue_count % 5] = -np.ones((3, 2))
+        else:
+            self.pred_queue[self.pred_queue_count % 5] = np.vstack((transformed_dart_coords, -np.ones((3 - len(transformed_dart_coords), 2))))
+        self.pred_queue_count += 1
+
+        if self.wait_for_dart_removal:
+            count = 0
+            for frame in self.pred_queue:
+                if np.all(frame == -1):
+                    count += 1
+            if count >= repeat_threshold:
+                self._commit_score()
+
+        elif self.darts_in_visit.count('') > 0:
+            unique_predictions = np.unique(self.pred_queue[self.pred_queue != -1].reshape(-1, 2), axis=0)
+            matches = {tuple(pred): [] for pred in unique_predictions}
+
+            for frame in self.pred_queue:
+                for pred in frame:
+                    if np.any(pred == -1):
+                        continue
+                    for unique_pred in unique_predictions:
+                        if self._distance(pred, unique_pred) < 0.01:
+                            matches[tuple(unique_pred)].append(pred)
+                            break
+            matches = {k: v for k, v in sorted(matches.items(), key=lambda item: len(item[1]), reverse=True) if len(v) >= repeat_threshold}
+            best_predictions = []
+            for _, match_ in matches.items():
+                best_predictions.append(np.mean(match_, axis=0))
+
+            if len(self.dart_coords_in_visit) == 0:
+                self.dart_coords_in_visit = [pred for pred in best_predictions[:3]]
+
+            else:
+                for best_pred in best_predictions:
+                    if all([self._distance(coords, best_pred) > 0.01 for coords in self.dart_coords_in_visit]):
+                        if len(self.dart_coords_in_visit) == 3:
+                            break
+                        self.dart_coords_in_visit.append(best_pred)
+
+    def start(self, GUI, source, scorer, resolution=None):
+        self.scorer = scorer
+        self.num_corrections = 0
+
+        self.dart_coords_in_visit, self.darts_in_visit = [], [''] * 3
+        self.user_calibration = -np.ones((6, 2))
+        self.wait_for_dart_removal = False
+        self.game_over = False
+
+        self.pred_queue = -np.ones((5, 3, 2))  # implement FIFO queue to store the last 5 frames' predictions
+        self.pred_queue_count = 0
+        repeat_threshold = 3  # threshold number of frames to commit a dart
+
+        prev_frame_time = 0
+
+        cap = cv2.VideoCapture(0 if source == 'webcam' else f'http://{source}/video')
+
+        while cap.isOpened():
+            if self.game_over:
+                break
+
+            ret, frame = cap.read()
+            if not ret:
+                break
+
+            crop, crop_start, crop_size = self._centre_square_crop(frame)
+
+            t0 = time.time()
+            result = self.model(crop, conf=self.conf)
+            result.speed = {'inference': (time.time() - t0) * 1000}
+            result.orig_img = frame
+            result.boxes.xywh = result.boxes.xywhn * crop_size  # crop-pixel space, matches result.orig_img's crop
+
+            calibration_coords, dart_coords = self.predict.process_yolo_output(result)
+            if np.count_nonzero(calibration_coords == -1) / 2 > 2:
+                continue
+
+            calibration_coords = np.where(self.user_calibration == -1, calibration_coords, self.user_calibration)
+
+            H_matrix = self.predict.find_homography(calibration_coords, crop_size)
+            transformed_dart_coords = self.predict.transform_to_boardplane(H_matrix[0], dart_coords, crop_size)
+
+            self._process_predictions(transformed_dart_coords, repeat_threshold)
+
+            self.darts_in_visit, score = self.predict.score(np.array(self.dart_coords_in_visit))
+            while len(self.darts_in_visit) < 3:
+                self.darts_in_visit.append('')
+
+            score, remaining = self._assess_visit(self.darts_in_visit)
+
+            new_frame_time = time.time()
+            fps = round(1 / (new_frame_time - prev_frame_time), 1) if prev_frame_time else 0.0
+            prev_frame_time = new_frame_time
+
+            GUI._display_graphics(result, H_matrix, crop_start, crop_size, calibration_coords, dart_coords, score, remaining, fps)
+
+        cap.release()
+        print(f'Number of user corrections: {self.num_corrections}')
+        print(f'Number of darts thrown: {np.sum(self.scorer.num_dart_history)}')
+
+
+if __name__ == "__main__":
+    pass

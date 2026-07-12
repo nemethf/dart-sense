@@ -5,3 +5,4 @@ onnxruntime>=1.17
 opencv-python-headless>=4.9
 numpy>=1.24
 pillow>=10.0
+pyttsx3>=2.90  # only needed by GUI.py's game_logic.py for spoken score call-outs
