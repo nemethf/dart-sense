@@ -16,6 +16,7 @@ from video_processing import VideoProcessing
 from game_logic import GameLogic
 from get_scores import GetScores
 
+import argparse
 import cv2
 import numpy as np
 import os
@@ -27,6 +28,29 @@ from PIL import ImageTk, Image
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_WEIGHTS = os.path.join(HERE, 'models', 'dart_yolo_800_fp16.onnx')
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Dart Sense (optimised, ONNX) live-scoring GUI")
+
+    # menu-screen settings - these just pre-fill the menu fields, which
+    # remain editable before the game starts
+    parser.add_argument('--game-type', default='x01', choices=['x01', '121', 'cricket'], help='game type (default: %(default)s)')
+    parser.add_argument('--legs', type=int, default=3, help='legs, first to (default: %(default)s)')
+    parser.add_argument('--starting-score', type=int, default=501, help='x01 starting score (default: %(default)s)')
+    parser.add_argument('--players', type=int, default=1, help='number of players (default: %(default)s)')
+    parser.add_argument('--player-names', nargs='*', default=None, metavar='NAME', help='player names, space separated (default: "Player 1", "Player 2", ...)')
+    parser.add_argument('--call-scores', action=argparse.BooleanOptionalAction, default=True, help='speak scores out loud (default: %(default)s)')
+    parser.add_argument('--ip', default='192.168.0.56:8080', help='webcam IP:port, e.g. from the IP Webcam app (default: %(default)s)')
+    parser.add_argument('--demo-mode', action=argparse.BooleanOptionalAction, default=False, help='demo mode: smaller canvas, no debug controls (default: %(default)s)')
+    parser.add_argument('--calibration-conf', type=float, default=None, help='minimum confidence to trust a calibration marker; live feeds often need this lower than the 0.85 default, try 0.6-0.7 (default: GetScores default / DART_CALIBRATION_CONF env var)')
+
+    # model settings - not shown in the menu, only available via CLI
+    parser.add_argument('--weights', default=DEFAULT_WEIGHTS, help='path to the ONNX model (default: %(default)s)')
+    parser.add_argument('--imgsz', type=int, default=800, help='model input size the weights were exported for (default: %(default)s)')
+    parser.add_argument('--conf', type=float, default=0.5, help='detection confidence threshold for the initial NMS filtering (default: %(default)s)')
+
+    return parser.parse_args()
 
 
 class ToolTip:
@@ -57,8 +81,9 @@ class ToolTip:
 
 
 class GUI:
-    def __init__(self):
-        self.video_processing = VideoProcessing(DEFAULT_WEIGHTS)
+    def __init__(self, args=None):
+        self.args = args or parse_args()
+        self.video_processing = VideoProcessing(self.args.weights, imgsz=self.args.imgsz, conf=self.args.conf, calibration_conf=self.args.calibration_conf)
         self.predict = GetScores()
 
         self.root = Tk()
@@ -72,42 +97,42 @@ class GUI:
 
         # add widgets for selecting game type
         ttk.Label(self.menu_frame, text="Game type:").grid(column=1, row=2, sticky=W)
-        self.game_type = StringVar(self.menu_frame, "x01")
-        game_type_combobox = ttk.Combobox(self.menu_frame, textvariable=self.game_type, values=["x01", "121", "cricket (not coded)"])
+        self.game_type = StringVar(self.menu_frame, self.args.game_type)
+        game_type_combobox = ttk.Combobox(self.menu_frame, textvariable=self.game_type, values=["x01", "121", "cricket"])
         game_type_combobox.grid(column=2, row=2, sticky=(W, E))
 
         ttk.Label(self.menu_frame, text="Legs (first to):").grid(column=1, row=3, sticky=W)
-        self.legs = IntVar(self.menu_frame, 3)
+        self.legs = IntVar(self.menu_frame, self.args.legs)
         legs_entry = ttk.Entry(self.menu_frame, width=7, textvariable=self.legs)
         legs_entry.grid(column=2, row=3, sticky=(W, E))
 
         # if x01, add widget to allow user to enter starting score
-        self.starting_score = IntVar(self.menu_frame, 501)
+        self.starting_score = IntVar(self.menu_frame, self.args.starting_score)
         ttk.Label(self.menu_frame, text="Starting score:").grid(column=1, row=4, sticky=W)
         starting_score_entry = ttk.Entry(self.menu_frame, width=7, textvariable=self.starting_score)
         starting_score_entry.grid(column=2, row=4, sticky=(W, E))
 
         # add widgets for selecting number of players
         ttk.Label(self.menu_frame, text="Players:").grid(column=1, row=1, sticky=W)
-        self.num_players = IntVar(self.menu_frame, 1)
+        self.num_players = IntVar(self.menu_frame, self.args.players)
         num_players_entry = ttk.Entry(self.menu_frame, width=7, textvariable=self.num_players)
         num_players_entry.grid(column=2, row=1, sticky=(W, E))
 
         # add tickbox for calling out scores
         ttk.Label(self.menu_frame, text="Call scores:").grid(column=1, row=5, sticky=W)
-        self.call_scores = BooleanVar(self.menu_frame, True)
+        self.call_scores = BooleanVar(self.menu_frame, self.args.call_scores)
         call_scores_checkbutton = ttk.Checkbutton(self.menu_frame, variable=self.call_scores)
         call_scores_checkbutton.grid(column=2, row=5, sticky=W)
 
         # create widget for ip webcam source
         ttk.Label(self.menu_frame, text="Webcam IP:").grid(column=1, row=6, sticky=W)
-        self.ip = StringVar(self.menu_frame, "192.168.0.56:8080")
+        self.ip = StringVar(self.menu_frame, self.args.ip)
         ip_entry = ttk.Entry(self.menu_frame, width=15, textvariable=self.ip)
         ip_entry.grid(column=2, row=6, sticky=(W, E))
 
         # tick button for demo mode
         ttk.Label(self.menu_frame, text="Demo mode:").grid(column=1, row=7, sticky=W)
-        self.demo_mode = BooleanVar(self.menu_frame, False)
+        self.demo_mode = BooleanVar(self.menu_frame, self.args.demo_mode)
         demo_mode_checkbutton = ttk.Checkbutton(self.menu_frame, variable=self.demo_mode)
         demo_mode_checkbutton.grid(column=2, row=7, sticky=W)
 
@@ -139,8 +164,10 @@ class GUI:
             back_button.grid(column=1, row=1, sticky=W)
             ttk.Label(self.player_frame, text="Player names:").grid(column=1, row=2, sticky=W)
             self.player_names = []
+            names = self.args.player_names or []
             for i in range(1, self.num_players.get() + 1):
-                player_name = StringVar(self.player_frame, f'Player {i}')
+                default_name = names[i - 1] if i - 1 < len(names) else f'Player {i}'
+                player_name = StringVar(self.player_frame, default_name)
                 player_entry = ttk.Entry(self.player_frame, width=7, textvariable=player_name)
                 player_entry.grid(column=2, row=i + 1, sticky=(W, E))
                 self.player_names.append(player_name)
@@ -541,4 +568,4 @@ class GUI:
 
 
 if __name__ == '__main__':
-    GUI().launch()
+    GUI(parse_args()).launch()
