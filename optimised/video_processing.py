@@ -123,7 +123,13 @@ class VideoProcessing:
 
         prev_frame_time = 0
 
+        calibrated = False  # becomes True once >= 4 of 6 markers are found in a frame
+        last_wait_log = 0.0
+        wait_log_interval = 1.0  # seconds between "still waiting" log messages
+
+        print(f'Connecting to video source: {source}')
         cap = cv2.VideoCapture(0 if source == 'webcam' else f'http://{source}/video')
+        print(f'Waiting for calibration (confidence threshold: {self.predict.calibration_conf})...')
 
         while cap.isOpened():
             if self.game_over:
@@ -142,8 +148,20 @@ class VideoProcessing:
             result.boxes.xywh = result.boxes.xywhn * crop_size  # crop-pixel space, matches result.orig_img's crop
 
             calibration_coords, dart_coords = self.predict.process_yolo_output(result)
-            if np.count_nonzero(calibration_coords == -1) / 2 > 2:
+            n_markers_found = 6 - int(np.count_nonzero(calibration_coords == -1) / 2)
+
+            if n_markers_found < 4:
+                if calibrated:
+                    print(f'Calibration lost ({n_markers_found}/6 markers) - waiting to reacquire...')
+                    calibrated = False
+                now = time.time()
+                if now - last_wait_log >= wait_log_interval:
+                    print(f'Waiting for calibration: {n_markers_found}/6 markers detected (need at least 4)')
+                    last_wait_log = now
                 continue
+            elif not calibrated:
+                print(f'Calibration acquired: {n_markers_found}/6 markers detected - starting scoring')
+                calibrated = True
 
             calibration_coords = np.where(self.user_calibration == -1, calibration_coords, self.user_calibration)
 
