@@ -768,6 +768,12 @@ class GUI:
 
         self.canvas.delete('all')
         GUI_img = ImageTk.PhotoImage(image=Image.fromarray(GUI_img[:, :, ::-1]))
+        # keep a reference past this function returning, else tkinter garbage-collects
+        # the PhotoImage (deleting the underlying Tcl image data) before the canvas
+        # actually gets around to drawing it - the redraw is no longer synchronous
+        # with this call now that _render() runs from a root.after() poll instead of
+        # ending with the old (removed) root.update()
+        self._canvas_photo = GUI_img
         self.canvas.create_image(0, 0, image=GUI_img, anchor=NW)
 
         if self.display_predictions.get():
