@@ -19,7 +19,57 @@ from onnx_yolo import OnnxYolo
 
 import numpy as np
 import cv2
+import threading
 import time
+
+
+class _FrameGrabber:
+    """Continuously reads frames from a cv2.VideoCapture in a background
+    thread and keeps only the most recent one.
+
+    cv2.VideoCapture.read() returns frames from an internal buffer in FIFO
+    order. If the consumer (model inference) is slower than the source, that
+    buffer fills up and every read() returns an older, stale frame - the
+    lag between the GUI and the live stream then grows without bound. This
+    grabber instead reads as fast as the source allows and always discards
+    all but the latest frame, so the consumer sees what's currently
+    happening, dropping frames rather than queueing them.
+    """
+
+    def __init__(self, cap):
+        self.cap = cap
+        self._lock = threading.Lock()
+        self._frame = None
+        self._frame_id = 0
+        self._ret = True
+        self._stop = False
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self):
+        while not self._stop:
+            ret, frame = self.cap.read()
+            with self._lock:
+                self._ret = ret
+                if ret:
+                    self._frame = frame
+                    self._frame_id += 1
+            if not ret:
+                break
+
+    def read(self, last_seen_id=-1):
+        """Return (ret, frame, frame_id). frame is None if no frame newer
+        than last_seen_id has arrived yet."""
+        with self._lock:
+            if not self._ret:
+                return False, None, self._frame_id
+            if self._frame_id == last_seen_id:
+                return True, None, self._frame_id
+            return True, self._frame, self._frame_id
+
+    def stop(self):
+        self._stop = True
+        self._thread.join(timeout=1)
 
 
 class VideoProcessing:
@@ -138,9 +188,11 @@ class VideoProcessing:
 
         print(f'Connecting to video source: {source}')
         cap = cv2.VideoCapture(0 if source == 'webcam' else f'http://{source}/video')
+        grabber = _FrameGrabber(cap)
+        last_frame_id = -1
         print(f'Waiting for calibration (confidence threshold: {self.predict.calibration_conf})...')
 
-        while cap.isOpened():
+        while True:
             if self.game_over:
                 break
 
@@ -150,9 +202,12 @@ class VideoProcessing:
                     time.sleep(min_frame_interval - elapsed)
             last_frame_time = time.time()
 
-            ret, frame = cap.read()
+            ret, frame, last_frame_id = grabber.read(last_frame_id)
             if not ret:
                 break
+            if frame is None:  # no new frame since we last checked - avoid reprocessing a stale one
+                time.sleep(0.005)
+                continue
 
             crop, crop_start, crop_size = self._square_crop(frame)
 
@@ -197,6 +252,7 @@ class VideoProcessing:
 
             GUI._display_graphics(result, H_matrix, crop_start, crop_size, calibration_coords, dart_coords, score, remaining, fps)
 
+        grabber.stop()
         cap.release()
         print(f'Number of user corrections: {self.num_corrections}')
         print(f'Number of darts thrown: {np.sum(self.scorer.num_dart_history)}')
