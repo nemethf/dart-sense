@@ -137,12 +137,25 @@ class _FrameGrabber:
 
 
 class VideoProcessing:
-    def __init__(self, model_path="models/dart_yolo_800_fp16.onnx", imgsz=800, conf=0.5, calibration_conf=None, max_fps=None):
+    def __init__(self, model_path="models/dart_yolo_800_fp16.onnx", imgsz=800, conf=0.5, calibration_conf=None, max_fps=None,
+                 motion_threshold=2.0, motion_heartbeat=2.0):
         self.model = OnnxYolo(model_path, imgsz=imgsz)
         self.conf = conf
         self.predict = GetScores(model_path, calibration_conf=calibration_conf)
         self.max_fps = max_fps  # None/0 = pull frames as fast as the source provides them
         self.crop_rect = None  # (x0, y0, size) in source-frame pixels; None = centre square crop
+
+        # the model forward pass dominates per-frame cost (~130ms, see README
+        # benchmarks) - skip it when the frame hasn't meaningfully changed
+        # since the last one actually run through it (board static between
+        # throws, which is most of the time). motion_threshold is the mean
+        # absolute grayscale difference on a small (48x48) downsample of the
+        # crop; 0/None disables this and always runs inference.
+        # motion_heartbeat forces a real inference at least this often
+        # regardless, to bound worst-case staleness and re-verify calibration
+        # periodically even if nothing ever crosses the motion threshold.
+        self.motion_threshold = motion_threshold
+        self.motion_heartbeat = motion_heartbeat
 
         self.snapshot_box = _SnapshotBox()  # worker -> GUI: latest FrameResult
         self.command_queue = queue.Queue()  # GUI -> worker: correction commands
@@ -216,6 +229,21 @@ class VideoProcessing:
             size = min(h, w)
             x0, y0 = (w - size) // 2, (h - size) // 2
         return frame[y0:y0 + size, x0:x0 + size], np.array((x0, y0), dtype=np.float64), size
+
+    def _frame_changed(self, crop):
+        """Cheap perceptual diff against the last frame actually run through
+        the model (not just the previous frame - see _run), on a small
+        downsample so the check itself stays far cheaper than the model
+        forward pass it's gating (measured against a real static scene: noise
+        floor is ~0.3-0.4 on this scale, so the default threshold of 2.0
+        gives a healthy margin). Returns (changed, thumbnail); the caller
+        only commits the thumbnail as the new comparison baseline when it
+        actually runs inference on this frame, so a slow drift accumulates
+        against a fixed reference instead of resetting every frame."""
+        small = cv2.resize(crop, (48, 48), interpolation=cv2.INTER_AREA)
+        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).astype(np.int16)
+        changed = self._last_thumb is None or np.abs(gray - self._last_thumb).mean() > self.motion_threshold
+        return changed, gray
 
     def _process_predictions(self, transformed_dart_coords, repeat_threshold):
         if len(transformed_dart_coords) == 0:
@@ -298,6 +326,10 @@ class VideoProcessing:
         prev_frame_time = 0
         frame_id = 0
 
+        self._last_thumb = None  # for _frame_changed
+        last_inference_time = 0.0
+        cached_result = cached_calibration_coords = cached_dart_coords = None
+
         calibrated = False  # becomes True once >= 4 of 6 markers are found in a frame
         last_wait_log = 0.0
         wait_log_interval = 1.0  # seconds between "still waiting" log messages
@@ -335,14 +367,31 @@ class VideoProcessing:
                 continue
 
             crop, crop_start, crop_size = self._square_crop(frame)
+            frame_changed, thumb = self._frame_changed(crop)
 
-            t0 = time.time()
-            result = self.model(crop, conf=self.conf)
-            result.speed = {'inference': (time.time() - t0) * 1000}
-            result.orig_img = frame
-            result.boxes.xywh = result.boxes.xywhn * crop_size  # crop-pixel space, matches result.orig_img's crop
+            run_inference = (
+                not self.motion_threshold
+                or cached_result is None
+                or (time.time() - last_inference_time) >= self.motion_heartbeat
+                or frame_changed
+            )
 
-            calibration_coords, dart_coords = self.predict.process_yolo_output(result)
+            if run_inference:
+                t0 = time.time()
+                result = self.model(crop, conf=self.conf)
+                result.speed = {'inference': (time.time() - t0) * 1000}
+                result.boxes.xywh = result.boxes.xywhn * crop_size  # crop-pixel space, matches result.orig_img's crop
+                calibration_coords, dart_coords = self.predict.process_yolo_output(result)
+                cached_result, cached_calibration_coords, cached_dart_coords = result, calibration_coords, dart_coords
+                last_inference_time = time.time()
+                self._last_thumb = thumb  # new comparison baseline - only updates when we actually inferenced
+            else:
+                # frame is (near-)identical to the last one run through the
+                # model - reuse its detections rather than repeat the ~130ms
+                # forward pass for no new information
+                result, calibration_coords, dart_coords = cached_result, cached_calibration_coords, cached_dart_coords
+            result.orig_img = frame  # keep the displayed feed showing the current frame either way
+
             n_markers_found = 6 - int(np.count_nonzero(calibration_coords == -1) / 2)
 
             if n_markers_found < 4:

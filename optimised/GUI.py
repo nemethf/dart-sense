@@ -82,6 +82,8 @@ def parse_args():
     parser.add_argument('--weights', default=DEFAULT_WEIGHTS, help='path to the ONNX model (default: %(default)s)')
     parser.add_argument('--imgsz', type=int, default=800, help='model input size the weights were exported for (default: %(default)s)')
     parser.add_argument('--conf', type=float, default=0.5, help='detection confidence threshold for the initial NMS filtering (default: %(default)s)')
+    parser.add_argument('--motion-threshold', type=float, default=0, help='skip re-running the model when consecutive frames are nearly identical (mean grayscale pixel diff on a 48x48 downsample, below this = unchanged); the model forward pass dominates CPU cost, and the board is static most of the time between throws. 0 disables this and always runs inference (default: %(default)s)')
+    parser.add_argument('--motion-heartbeat', type=float, default=2.0, help='force a real inference at least this often in seconds, regardless of motion, to bound staleness and periodically re-verify calibration (default: %(default)s)')
 
     return parser.parse_args()
 
@@ -116,7 +118,7 @@ class ToolTip:
 class GUI:
     def __init__(self, args=None):
         self.args = args or parse_args()
-        self.video_processing = VideoProcessing(self.args.weights, imgsz=self.args.imgsz, conf=self.args.conf, calibration_conf=self.args.calibration_conf, max_fps=self.args.max_fps)
+        self.video_processing = VideoProcessing(self.args.weights, imgsz=self.args.imgsz, conf=self.args.conf, calibration_conf=self.args.calibration_conf, max_fps=self.args.max_fps, motion_threshold=self.args.motion_threshold, motion_heartbeat=self.args.motion_heartbeat)
         self.predict = GetScores()
 
         self.root = Tk()
@@ -208,10 +210,32 @@ class GUI:
                                      "region to crop and feed to the model. Defaults to a\n"
                                      "centre square crop of the frame if left unset.")
 
+        # skip re-running the model on frames that look the same as the last
+        # one it actually ran on - the model forward pass dominates CPU cost,
+        # and the board is static most of the time between throws
+        ttk.Label(self.menu_frame, text="Motion threshold:").grid(column=1, row=11, sticky=W)
+        self.motion_threshold = DoubleVar(self.menu_frame, self.video_processing.motion_threshold or 0)
+        motion_threshold_entry = ttk.Entry(self.menu_frame, width=7, textvariable=self.motion_threshold)
+        motion_threshold_entry.grid(column=2, row=11, sticky=(W, E))
+        ToolTip(motion_threshold_entry, "Skip re-running the model when consecutive frames look\n"
+                                         "the same (mean grayscale pixel diff below this on a\n"
+                                         "48x48 downsample). Lower = more sensitive to small\n"
+                                         "changes. 0 disables this and always runs inference.")
+
+        ttk.Label(self.menu_frame, text="Motion heartbeat (s):").grid(column=1, row=12, sticky=W)
+        self.motion_heartbeat = DoubleVar(self.menu_frame, self.video_processing.motion_heartbeat or 0)
+        motion_heartbeat_entry = ttk.Entry(self.menu_frame, width=7, textvariable=self.motion_heartbeat)
+        motion_heartbeat_entry.grid(column=2, row=12, sticky=(W, E))
+        ToolTip(motion_heartbeat_entry, "Force a real inference at least this often (seconds),\n"
+                                         "regardless of motion, to bound staleness and keep\n"
+                                         "re-verifying calibration even on a static scene.")
+
         def _start_game():
             self.video_processing.predict.calibration_conf = self.calibration_conf.get()
             self.video_processing.max_fps = self.max_fps.get()
             self.video_processing.crop_rect = self.crop_rect
+            self.video_processing.motion_threshold = self.motion_threshold.get()
+            self.video_processing.motion_heartbeat = self.motion_heartbeat.get()
             self.speaker = Speaker() if self.call_scores.get() else None
             self.scorer = GameLogic(self.game_type.get(), [player.get() for player in self.player_names], self.starting_score.get(), self.legs.get(), self.call_scores.get(), speak=self.speaker.say if self.speaker else None)
             self._game_screen()
@@ -246,7 +270,7 @@ class GUI:
 
         # create button to allow user to add player names
         add_player_names_button = ttk.Button(self.menu_frame, text="Next", command=update_player_names)
-        add_player_names_button.grid(column=2, row=11, sticky=W, columnspan=2)
+        add_player_names_button.grid(column=2, row=13, sticky=W, columnspan=2)
         self.root.bind("<Return>", lambda e: add_player_names_button.invoke())
         self.root.mainloop()
 
