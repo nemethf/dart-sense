@@ -30,6 +30,17 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_WEIGHTS = os.path.join(HERE, 'models', 'dart_yolo_800_fp16.onnx')
 
 
+def _parse_crop_region(s):
+    parts = s.split(',')
+    if len(parts) != 3:
+        raise argparse.ArgumentTypeError('expected "x0,y0,size", e.g. "120,0,960"')
+    try:
+        x0, y0, size = (int(p) for p in parts)
+    except ValueError:
+        raise argparse.ArgumentTypeError('expected "x0,y0,size", e.g. "120,0,960"')
+    return x0, y0, size
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description="Dart Sense (optimised, ONNX) live-scoring GUI")
 
@@ -45,6 +56,7 @@ def parse_args():
     parser.add_argument('--demo-mode', action=argparse.BooleanOptionalAction, default=False, help='demo mode: smaller canvas, no debug controls (default: %(default)s)')
     parser.add_argument('--calibration-conf', type=float, default=None, help='minimum confidence to trust a calibration marker; live feeds often need this lower than the 0.85 default, try 0.6-0.7 (default: GetScores default / DART_CALIBRATION_CONF env var)')
     parser.add_argument('--max-fps', type=float, default=0, help='cap how fast frames are pulled from the webcam, 0 = unlimited (default: %(default)s)')
+    parser.add_argument('--crop-region', type=_parse_crop_region, default=None, metavar='X0,Y0,SIZE', help='pixel region of the source frame to crop and feed to the model, as "x0,y0,size" (default: centre square crop; can also be set from the GUI\'s "Select..." button)')
 
     # model settings - not shown in the menu, only available via CLI
     parser.add_argument('--weights', default=DEFAULT_WEIGHTS, help='path to the ONNX model (default: %(default)s)')
@@ -91,6 +103,8 @@ class GUI:
         self.root.title("Dart Sense")
         self.root.columnconfigure(0, weight=1)  # columns and rows are resized to fill window
         self.root.rowconfigure(0, weight=1)
+
+        self.crop_rect = self.args.crop_region  # (x0, y0, size) in source-frame pixels; None = centre square crop
 
     def launch(self):
         self.menu_frame = ttk.Frame(self.root, padding="3 3 12 12")
@@ -159,9 +173,22 @@ class GUI:
                                 "Lower this to reduce CPU/network load if scoring doesn't\n"
                                 "need every frame.")
 
+        # let the user pick which part of the webcam frame gets cropped and
+        # fed to the model, instead of always the centre square
+        ttk.Label(self.menu_frame, text="Crop area:").grid(column=1, row=10, sticky=W)
+        self.crop_status = StringVar(self.menu_frame, "Centre (default)" if self.crop_rect is None else f"Custom ({self.crop_rect[0]}, {self.crop_rect[1]}, {self.crop_rect[2]}px)")
+        crop_status_label = ttk.Label(self.menu_frame, textvariable=self.crop_status)
+        crop_status_label.grid(column=2, row=10, sticky=(W, E))
+        crop_select_button = ttk.Button(self.menu_frame, text="Select...", command=self._select_crop_area)
+        crop_select_button.grid(column=3, row=10, sticky=W)
+        ToolTip(crop_select_button, "Grab a frame from the webcam and drag out the square\n"
+                                     "region to crop and feed to the model. Defaults to a\n"
+                                     "centre square crop of the frame if left unset.")
+
         def _start_game():
             self.video_processing.predict.calibration_conf = self.calibration_conf.get()
             self.video_processing.max_fps = self.max_fps.get()
+            self.video_processing.crop_rect = self.crop_rect
             self.scorer = GameLogic(self.game_type.get(), [player.get() for player in self.player_names], self.starting_score.get(), self.legs.get(), self.call_scores.get())
             self._game_screen()
             self.video_processing.start(self, self.ip.get(), self.scorer)
@@ -192,9 +219,88 @@ class GUI:
 
         # create button to allow user to add player names
         add_player_names_button = ttk.Button(self.menu_frame, text="Next", command=update_player_names)
-        add_player_names_button.grid(column=2, row=10, sticky=W, columnspan=2)
+        add_player_names_button.grid(column=2, row=11, sticky=W, columnspan=2)
         self.root.bind("<Return>", lambda e: add_player_names_button.invoke())
         self.root.mainloop()
+
+    def _select_crop_area(self):
+        """Grab a single frame from the configured webcam source and let the
+        user drag out a square region on it, to use as the model's crop
+        instead of the default centre square."""
+        source = self.ip.get()
+        cap = cv2.VideoCapture(0 if source == 'webcam' else f'http://{source}/video')
+        ret, frame = cap.read()
+        cap.release()
+        if not ret:
+            self.crop_status.set("Couldn't grab a frame - check the webcam IP")
+            return
+
+        h, w = frame.shape[:2]
+        scale = min(700 / w, 700 / h, 1.0)
+        disp_w, disp_h = int(w * scale), int(h * scale)
+        disp_frame = cv2.resize(frame, (disp_w, disp_h))
+
+        top = Toplevel(self.root)
+        top.title("Select crop area")
+
+        ttk.Label(top, text="Drag to draw a square, then Confirm (Enter). Esc cancels.").grid(column=0, row=0, columnspan=3, sticky=W)
+
+        canvas = Canvas(top, width=disp_w, height=disp_h)
+        canvas.grid(column=0, row=1, columnspan=3)
+        photo = ImageTk.PhotoImage(image=Image.fromarray(disp_frame[:, :, ::-1]))
+        canvas.image = photo  # keep a reference, else tkinter garbage-collects it
+        canvas.create_image(0, 0, image=photo, anchor=NW)
+
+        selection = {'start': None, 'end': None, 'rect': None}
+
+        def on_press(event):
+            selection['start'] = (max(0, min(disp_w, event.x)), max(0, min(disp_h, event.y)))
+            selection['end'] = None
+            if selection['rect'] is not None:
+                canvas.delete(selection['rect'])
+                selection['rect'] = None
+
+        def on_drag(event):
+            if selection['start'] is None:
+                return
+            x0, y0 = selection['start']
+            dx, dy = event.x - x0, event.y - y0
+            side = max(abs(dx), abs(dy))  # keep the drag square
+            x1 = max(0, min(disp_w, x0 + (side if dx >= 0 else -side)))
+            y1 = max(0, min(disp_h, y0 + (side if dy >= 0 else -side)))
+            selection['end'] = (x1, y1)
+            if selection['rect'] is not None:
+                canvas.delete(selection['rect'])
+            selection['rect'] = canvas.create_rectangle(x0, y0, x1, y1, outline='red', width=2)
+
+        def confirm(event=None):
+            if selection['start'] is not None and selection['end'] is not None:
+                x0, y0 = selection['start']
+                x1, y1 = selection['end']
+                left, right = sorted((x0, x1))
+                top_, bottom = sorted((y0, y1))
+                size_disp = min(right - left, bottom - top_)
+                if size_disp >= 10:  # ignore accidental clicks/tiny drags
+                    self.crop_rect = (int(left / scale), int(top_ / scale), int(size_disp / scale))
+                    self.crop_status.set(f"Custom ({self.crop_rect[0]}, {self.crop_rect[1]}, {self.crop_rect[2]}px)")
+            top.destroy()
+
+        def reset_to_centre():
+            self.crop_rect = None
+            self.crop_status.set("Centre (default)")
+            top.destroy()
+
+        canvas.bind("<ButtonPress-1>", on_press)
+        canvas.bind("<B1-Motion>", on_drag)
+
+        button_frame = ttk.Frame(top)
+        button_frame.grid(column=0, row=2, columnspan=3, sticky=W)
+        ttk.Button(button_frame, text="Confirm", command=confirm).grid(column=0, row=0)
+        ttk.Button(button_frame, text="Reset to centre", command=reset_to_centre).grid(column=1, row=0)
+        ttk.Button(button_frame, text="Cancel", command=top.destroy).grid(column=2, row=0)
+
+        top.bind("<Return>", confirm)
+        top.bind("<Escape>", lambda e: top.destroy())
 
     def _game_screen(self):
         self.player_frame.destroy()

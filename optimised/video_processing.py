@@ -28,6 +28,7 @@ class VideoProcessing:
         self.conf = conf
         self.predict = GetScores(model_path, calibration_conf=calibration_conf)
         self.max_fps = max_fps  # None/0 = pull frames as fast as the source provides them
+        self.crop_rect = None  # (x0, y0, size) in source-frame pixels; None = centre square crop
 
     def _distance(self, coord1, coord2):
         return np.sqrt(np.sum((coord1 - coord2) ** 2))
@@ -61,10 +62,14 @@ class VideoProcessing:
         self.pred_queue = -np.ones((5, 3, 2))
         self.pred_queue_count = 0
 
-    def _centre_square_crop(self, frame):
+    def _square_crop(self, frame):
         h, w = frame.shape[:2]
-        size = min(h, w)
-        x0, y0 = (w - size) // 2, (h - size) // 2
+        if self.crop_rect is not None:
+            x0, y0, size = self.crop_rect
+            size = min(size, w - x0, h - y0)  # clamp in case the source resolution changed since selection
+        else:
+            size = min(h, w)
+            x0, y0 = (w - size) // 2, (h - size) // 2
         return frame[y0:y0 + size, x0:x0 + size], np.array((x0, y0), dtype=np.float64), size
 
     def _process_predictions(self, transformed_dart_coords, repeat_threshold):
@@ -149,7 +154,7 @@ class VideoProcessing:
             if not ret:
                 break
 
-            crop, crop_start, crop_size = self._centre_square_crop(frame)
+            crop, crop_start, crop_size = self._square_crop(frame)
 
             t0 = time.time()
             result = self.model(crop, conf=self.conf)
