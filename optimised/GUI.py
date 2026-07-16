@@ -30,6 +30,7 @@ import cv2
 import numpy as np
 import os
 import threading
+import traceback
 
 from tkinter import *
 from tkinter import font  # submodule for dealing with fonts
@@ -249,6 +250,20 @@ class GUI:
         self.root.bind("<Return>", lambda e: add_player_names_button.invoke())
         self.root.mainloop()
 
+        # mainloop() only returns once the window is already gone (root.quit()
+        # was called by _shutdown/_show_game_over, which only *signal* the
+        # worker/speaker to stop so the Tk thread is never blocked while the
+        # window is visible). Block briefly here - invisible to the user - to
+        # actually join those daemon threads before the process exits: killing
+        # a daemon thread mid native call (e.g. onnxruntime's session.run(),
+        # cv2's cap.read()) during Python's own interpreter shutdown reliably
+        # aborts/segfaults the whole process, independent of Tk entirely -
+        # confirmed by reproducing it with request_stop()+immediate exit and
+        # no Tk involved at all, and confirming stop()'s join eliminates it.
+        self.video_processing.stop()
+        if self.speaker is not None:
+            self.speaker.stop()
+
     def _select_crop_area(self):
         """Grab a single frame from the configured webcam source and let the
         user drag out a square region on it, to use as the model's crop
@@ -346,7 +361,13 @@ class GUI:
         snap = self.video_processing.snapshot_box.read()
 
         if snap is not None and snap.frame_id != self._last_rendered_frame_id:
-            self._render(snap)
+            try:
+                self._render(snap)
+            except Exception:
+                # a bad frame (e.g. a transient degenerate homography) must not
+                # permanently freeze the canvas - log it and keep polling so the
+                # next snapshot gets a fresh chance to render
+                traceback.print_exc()
             self._last_rendered_frame_id = snap.frame_id
 
         if snap is not None:

@@ -114,6 +114,12 @@ class _FrameGrabber:
                     self._frame_id += 1
             if not ret:
                 break
+        # release from the same thread that calls read() on it - cv2.VideoCapture
+        # isn't thread-safe, and stop()'s join() can time out while a slow/stalled
+        # cap.read() is still in flight, so releasing from the caller's thread can
+        # race a concurrent read() and crash (observed: SIGABRT from the FFmpeg
+        # backend under exactly this condition)
+        self.cap.release()
 
     def read(self, last_seen_id=-1):
         """Return (ret, frame, frame_id). frame is None if no frame newer
@@ -125,9 +131,9 @@ class _FrameGrabber:
                 return True, None, self._frame_id
             return True, self._frame, self._frame_id
 
-    def stop(self):
+    def stop(self, timeout=1):
         self._stop = True
-        self._thread.join(timeout=1)
+        self._thread.join(timeout=timeout)
 
 
 class VideoProcessing:
@@ -386,8 +392,7 @@ class VideoProcessing:
                 score=score, remaining=remaining, fps=fps, darts_in_visit=list(self.darts_in_visit), dart_coords_in_visit=list(self.dart_coords_in_visit),
                 status='game_over' if self.game_over else status, game_over=self.game_over, frame_id=frame_id))
 
-        grabber.stop()
-        cap.release()
+        grabber.stop()  # releases cap itself, from its own thread - see _FrameGrabber._run
         print(f'Number of user corrections: {self.num_corrections}')
         print(f'Number of darts thrown: {np.sum(self.scorer.num_dart_history)}')
 
