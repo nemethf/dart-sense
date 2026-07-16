@@ -384,6 +384,7 @@ class GUI:
 
     def _game_screen(self):
         self.player_frame.destroy()
+        self.H_matrix = None  # no homography yet - set once calibration first succeeds
 
         if self.demo_mode.get():
             self.display_size = 500
@@ -614,11 +615,14 @@ class GUI:
 
             if self.display_type.get() == 'boardplane':
                 self.video_processing.command_queue.put(MoveDart(self.selected_index, x / self.display_size, y / self.display_size))
-            elif self.display_type.get() == 'imageplane':
+            elif self.display_type.get() == 'imageplane' and self.H_matrix is not None:
                 # as the coords are stored in the boardplane, need to convert them
                 coords = np.array([[x / self.display_size, y / self.display_size]])
                 transformed_coords = self.predict.transform_to_boardplane(self.H_matrix[0], coords, self.crop_size)
                 self.video_processing.command_queue.put(MoveDart(self.selected_index, transformed_coords[0, 0], transformed_coords[0, 1]))
+            # else: imageplane but no homography yet (still calibrating) -
+            # the oval being dragged is a raw live detection, not a
+            # committed dart, so there's nothing meaningful to send
 
     def _add_dart(self):
         snap = self.video_processing.snapshot_box.read()
@@ -699,18 +703,21 @@ class GUI:
             self.avg_labels[i].configure(text=int(np.round(self.scorer.averages[i])), font=font_)
 
     def _render(self, snap):
-        # while connecting/waiting for calibration the worker publishes a
-        # placeholder snapshot with no homography yet - nothing to draw,
-        # same as the pre-redesign loop simply not updating the canvas here
-        if snap.H_matrix is None:
+        # still connecting - no frame captured yet, nothing to draw at all
+        if snap.result is None:
             return
 
-        result, H_matrix, crop_start, crop_size = snap.result, snap.H_matrix, snap.crop_start, snap.crop_size
+        result, crop_start, crop_size = snap.result, snap.crop_start, snap.crop_size
         calibration_coords, dart_coords = snap.calibration_coords, snap.dart_coords
         score, remaining, fps = snap.score, snap.remaining, snap.fps
 
+        # snap.H_matrix is None until >=4/6 calibration markers are found; keep
+        # showing the raw feed (below) in that case instead of leaving the
+        # canvas blank, so the user can see the camera is alive and reposition
+        # it/the board while waiting for calibration
+        if snap.H_matrix is not None:
+            self.H_matrix = snap.H_matrix
         transformed_dart_coords = np.array(snap.dart_coords_in_visit)
-        self.H_matrix = H_matrix
         self.crop_size = crop_size
         self.calibration_coords = calibration_coords
         # graphics to display no larger than 500 pixels
@@ -718,7 +725,7 @@ class GUI:
 
         calibration_mask = np.all(np.logical_and(self.calibration_coords >= 0, self.calibration_coords <= 1), axis=1)  # remove any calibration points not detected or detected outside of square crop
 
-        if self.display_type.get() == 'boardplane':
+        if self.display_type.get() == 'boardplane' and snap.H_matrix is not None:
             GUI_img = cv2.warpPerspective(self.img, self.H_matrix[0], (self.crop_size, self.crop_size))
             GUI_img = cv2.resize(GUI_img, (self.display_size, self.display_size))
             GUI_img = self._overlay_board_outline(GUI_img, self.display_size)
@@ -727,11 +734,13 @@ class GUI:
                 calibrations_to_plot = (np.round(self.predict.boardplane_calibration_coords[calibration_mask] * self.display_size)).astype(int)
 
         else:
+            # also the fallback for 'boardplane' before calibration - there's
+            # no homography to warp with yet, so show the raw feed instead
             GUI_img = cv2.resize(self.img, (self.display_size, self.display_size))
             if self.display_predictions.get():
                 calibrations_to_plot = self.calibration_coords[calibration_mask]
                 calibrations_to_plot = (np.round(calibrations_to_plot * self.display_size)).astype(int)  # convert to pixel coords
-                if self.display_type.get() == 'imageplane' and len(transformed_dart_coords) > 0:  # must convert the committed dart coordinates back from boardplane to imageplane
+                if self.display_type.get() == 'imageplane' and snap.H_matrix is not None and len(transformed_dart_coords) > 0:  # must convert the committed dart coordinates back from boardplane to imageplane
                     self.inv_matrix = np.linalg.inv(self.H_matrix[0])
                     self.dart_coords_in_visit_imageplane = self.predict.transform_to_boardplane(self.inv_matrix, transformed_dart_coords, self.crop_size)
                     dart_coords = self.dart_coords_in_visit_imageplane
