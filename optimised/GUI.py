@@ -5,26 +5,45 @@ Same live-scoring app as the repo root's GUI.py, but wired to the ONNX
 video_processing.py in this folder instead of the ultralytics/torch one, so
 it runs on the lightweight optimised/requirements.txt stack (no torch).
 
-The only behavioural difference from the root version is in
-_display_graphics: since video_processing.py here crops each frame to a
-centre square *before* running the model, `result.boxes.xywh` already comes
-back in that crop's pixel space, so unlike the root version we don't
-subtract crop_start again when placing the "Live" debug boxes.
+One behavioural difference from the root version is in _render: since
+video_processing.py here crops each frame to a square *before* running the
+model, `result.boxes.xywh` already comes back in that crop's pixel space, so
+unlike the root version we don't subtract crop_start again when placing the
+"Live" debug boxes.
+
+The other difference is concurrency: video capture, inference, scoring and
+text-to-speech all run on background threads (video_processing.VideoProcessing
+and speaker.Speaker), never on the Tk thread. This GUI only ever touches Tk
+widgets/the canvas, polling the worker's latest published snapshot via
+root.after(...) in _poll_worker, and sends corrections (drag/add/delete a
+dart or calibration marker, commit score) to the worker through a command
+queue instead of mutating its state directly.
 """
 
-from video_processing import VideoProcessing
+from video_processing import VideoProcessing, MoveCalibration, DeleteCalibration, MoveDart, AddDart, DeleteDart, CommitScoreNow
 from game_logic import GameLogic
 from get_scores import GetScores
+from speaker import Speaker
 
 import argparse
 import cv2
 import numpy as np
 import os
+import threading
 
 from tkinter import *
 from tkinter import font  # submodule for dealing with fonts
 from tkinter import ttk  # submodule implementing a set of newer 'themed' widgets
 from PIL import ImageTk, Image
+
+POLL_INTERVAL_MS = 80  # how often the Tk thread polls the worker's latest snapshot (~12Hz)
+STATUS_TEXT = {
+    'connecting': 'Connecting...',
+    'waiting_calibration': 'Waiting for calibration...',
+    'scoring': '',
+    'speaking': 'Speaking...',
+    'game_over': 'Game over',
+}
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_WEIGHTS = os.path.join(HERE, 'models', 'dart_yolo_800_fp16.onnx')
@@ -103,8 +122,11 @@ class GUI:
         self.root.title("Dart Sense")
         self.root.columnconfigure(0, weight=1)  # columns and rows are resized to fill window
         self.root.rowconfigure(0, weight=1)
+        self.root.protocol("WM_DELETE_WINDOW", self._shutdown)
 
         self.crop_rect = self.args.crop_region  # (x0, y0, size) in source-frame pixels; None = centre square crop
+        self.speaker = None
+        self._poll_job = None
 
     def launch(self):
         self.menu_frame = ttk.Frame(self.root, padding="3 3 12 12")
@@ -179,9 +201,9 @@ class GUI:
         self.crop_status = StringVar(self.menu_frame, "Centre (default)" if self.crop_rect is None else f"Custom ({self.crop_rect[0]}, {self.crop_rect[1]}, {self.crop_rect[2]}px)")
         crop_status_label = ttk.Label(self.menu_frame, textvariable=self.crop_status)
         crop_status_label.grid(column=2, row=10, sticky=(W, E))
-        crop_select_button = ttk.Button(self.menu_frame, text="Select...", command=self._select_crop_area)
-        crop_select_button.grid(column=3, row=10, sticky=W)
-        ToolTip(crop_select_button, "Grab a frame from the webcam and drag out the square\n"
+        self.crop_select_button = ttk.Button(self.menu_frame, text="Select...", command=self._select_crop_area)
+        self.crop_select_button.grid(column=3, row=10, sticky=W)
+        ToolTip(self.crop_select_button, "Grab a frame from the webcam and drag out the square\n"
                                      "region to crop and feed to the model. Defaults to a\n"
                                      "centre square crop of the frame if left unset.")
 
@@ -189,9 +211,13 @@ class GUI:
             self.video_processing.predict.calibration_conf = self.calibration_conf.get()
             self.video_processing.max_fps = self.max_fps.get()
             self.video_processing.crop_rect = self.crop_rect
-            self.scorer = GameLogic(self.game_type.get(), [player.get() for player in self.player_names], self.starting_score.get(), self.legs.get(), self.call_scores.get())
+            self.speaker = Speaker() if self.call_scores.get() else None
+            self.scorer = GameLogic(self.game_type.get(), [player.get() for player in self.player_names], self.starting_score.get(), self.legs.get(), self.call_scores.get(), speak=self.speaker.say if self.speaker else None)
             self._game_screen()
-            self.video_processing.start(self, self.ip.get(), self.scorer)
+            self._last_rendered_frame_id = -1
+            self._poll_job = None
+            self.video_processing.start(self.ip.get(), self.scorer, speaker=self.speaker)
+            self._poll_worker()
 
         # use number of players to create entry boxes for player names
         def update_player_names():
@@ -226,11 +252,22 @@ class GUI:
     def _select_crop_area(self):
         """Grab a single frame from the configured webcam source and let the
         user drag out a square region on it, to use as the model's crop
-        instead of the default centre square."""
+        instead of the default centre square. The grab itself blocks (the
+        webcam may be slow to connect), so it runs on a background thread -
+        this handler only kicks that off and returns immediately."""
+        self.crop_select_button.state(['disabled'])
+        self.crop_status.set("Connecting...")
         source = self.ip.get()
+        threading.Thread(target=self._grab_crop_frame, args=(source,), daemon=True).start()
+
+    def _grab_crop_frame(self, source):
         cap = cv2.VideoCapture(0 if source == 'webcam' else f'http://{source}/video')
         ret, frame = cap.read()
         cap.release()
+        self.root.after(0, lambda: self._on_crop_frame_grabbed(ret, frame))
+
+    def _on_crop_frame_grabbed(self, ret, frame):
+        self.crop_select_button.state(['!disabled'])
         if not ret:
             self.crop_status.set("Couldn't grab a frame - check the webcam IP")
             return
@@ -302,6 +339,49 @@ class GUI:
         top.bind("<Return>", confirm)
         top.bind("<Escape>", lambda e: top.destroy())
 
+    def _poll_worker(self):
+        """Runs on the Tk thread via root.after - the only place that reads
+        the worker's latest snapshot and touches the canvas/status label.
+        Never calls into inference/scoring code directly."""
+        snap = self.video_processing.snapshot_box.read()
+
+        if snap is not None and snap.frame_id != self._last_rendered_frame_id:
+            self._render(snap)
+            self._last_rendered_frame_id = snap.frame_id
+
+        if snap is not None:
+            self.status_label.configure(text=STATUS_TEXT.get(snap.status, ''))
+
+        if snap is not None and snap.game_over:
+            self._show_game_over()
+            return
+
+        self._poll_job = self.root.after(POLL_INTERVAL_MS, self._poll_worker)
+
+    def _show_game_over(self):
+        # request_stop() only (not stop()): both threads are already
+        # exiting/idle by the time game_over is set, and this runs on the Tk
+        # thread, which must never block on a thread join
+        self.status_label.configure(text=STATUS_TEXT['game_over'])
+        self.video_processing.request_stop()
+        if self.speaker is not None:
+            self.speaker.request_stop()
+
+    def _shutdown(self):
+        # signal-only, non-blocking: this runs on the Tk thread (Escape /
+        # window close), which must never block on a background thread join.
+        # Both threads are daemons, so they'll finish cleaning up (releasing
+        # the camera, finishing/dropping queued speech) on their own even
+        # after the process starts exiting.
+        if self._poll_job is not None:
+            self.root.after_cancel(self._poll_job)
+            self._poll_job = None
+        if hasattr(self, 'video_processing'):
+            self.video_processing.request_stop()
+        if getattr(self, 'speaker', None) is not None:
+            self.speaker.request_stop()
+        self.root.quit()
+
     def _game_screen(self):
         self.player_frame.destroy()
 
@@ -356,6 +436,11 @@ class GUI:
         self.visit_label = ttk.Label(self.mainframe, font=self.current_player_font)
         self.visit_label.grid(column=5, row=2, sticky=W)
 
+        # shows what the scoring/TTS worker threads are currently doing, so
+        # the user always has visibility into background work
+        self.status_label = ttk.Label(self.mainframe)
+        self.status_label.grid(column=5, row=3, sticky=W)
+
         self.display_type = StringVar(self.mainframe, value='imageplane')
 
         self.display_predictions = BooleanVar(self.mainframe, True)
@@ -387,31 +472,31 @@ class GUI:
             ToolTip(labels_button, "Toggle score/confidence text labels next to each marker (shortcut: l)")
 
         # add button for allowing user to add a dart that hasn't been detected
-        add_button = ttk.Button(self.mainframe, text="Add dart", underline=0, command=lambda: self.video_processing.dart_coords_in_visit.append([0.5, 0.5]) if len(self.video_processing.dart_coords_in_visit) < 3 else None)
+        add_button = ttk.Button(self.mainframe, text="Add dart", underline=0, command=self._add_dart)
         add_button.grid(column=6, row=1, sticky=W)
         ToolTip(add_button, "Manually add a dart that wasn't detected automatically,\n"
                              "at the board centre - then drag it into place (shortcut: a)")
 
         # add button for committing score, in event of bounce-outs
-        commit_button = ttk.Button(self.mainframe, text="Commit score", underline=0, command=lambda: setattr(self.video_processing, 'wait_for_dart_removal', True))
+        commit_button = ttk.Button(self.mainframe, text="Commit score", underline=0, command=lambda: self.video_processing.command_queue.put(CommitScoreNow()))
         commit_button.grid(column=6, row=2, sticky=W)
         ToolTip(commit_button, "Score the current visit now, even with fewer than 3 darts.\n"
                                 "Use this for bounce-outs, where a dart won't be detected\n"
                                 "because it fell off the board (shortcut: Enter)")
 
         # button for saving image and labels in YOLO format
-        save_button = ttk.Button(self.mainframe, text="Save data", underline=0, command=self.save_data)
-        save_button.grid(column=6, row=3, sticky=W)
-        ToolTip(save_button, "Save this frame and its detected dart/calibration positions\n"
+        self.save_button = ttk.Button(self.mainframe, text="Save data", underline=0, command=self.save_data)
+        self.save_button.grid(column=6, row=3, sticky=W)
+        ToolTip(self.save_button, "Save this frame and its detected dart/calibration positions\n"
                               "as YOLO-format training data, in data/images and data/labels\n"
                               "(shortcut: s)")
         # assign key bindings for buttons
-        self.root.bind('<Escape>', lambda e: self.root.quit())
+        self.root.bind('<Escape>', lambda e: self._shutdown())
         self.root.bind('d', lambda e: transform_button.invoke() if self.display_type.get() == 'imageplane' else original_button.invoke() if self.display_type.get() == 'live' else live_button.invoke())
         self.root.bind('p', lambda e: prediction_button.invoke())
         self.root.bind('a', lambda e: add_button.invoke())
         self.root.bind('l', lambda e: labels_button.invoke())
-        self.root.bind('s', lambda e: save_button.invoke())
+        self.root.bind('s', lambda e: self.save_button.invoke())
         self.root.bind('<Return>', lambda e: commit_button.invoke())
 
         self.canvas.bind("<Button-1>", self.on_click)
@@ -467,6 +552,17 @@ class GUI:
         return image
 
     def save_data(self):
+        # snapshot the data now, on the main thread - self.img etc. will be
+        # overwritten by the next render, and the disk I/O itself runs on a
+        # background thread so it can't stall the UI
+        img = self.img.copy()
+        dart_coords_in_visit_imageplane = np.array(self.dart_coords_in_visit_imageplane, copy=True)
+        calibration_coords = np.array(self.calibration_coords, copy=True)
+
+        self.save_button.state(['disabled'])
+        threading.Thread(target=self._save_data_worker, args=(img, dart_coords_in_visit_imageplane, calibration_coords), daemon=True).start()
+
+    def _save_data_worker(self, img, dart_coords_in_visit_imageplane, calibration_coords):
         dir = 'data/images'
 
         # check files in dir to auto increment save file
@@ -480,32 +576,33 @@ class GUI:
 
         # Create the new file name
         image_path = os.path.join(dir, 'dart_' + new_num + '.jpg')
-        cv2.imwrite(image_path, self.img)
+        cv2.imwrite(image_path, img)
 
         label_path = os.path.join(dir.replace('images', 'labels'), 'dart_' + new_num + '.txt')
         label = ""
         # transform from boardplane back to imageplane
 
-        for dart in self.dart_coords_in_visit_imageplane:
+        for dart in dart_coords_in_visit_imageplane:
             label += f'4 {np.round(dart[0], 6)} {np.round(dart[1], 6)} 0.025 0.025\n'
 
-        for i in range(len(self.calibration_coords)):
-            if np.all(self.calibration_coords[i] != -1):
+        for i in range(len(calibration_coords)):
+            if np.all(calibration_coords[i] != -1):
                 if i >= 4:
                     class_num = i + 1
                 else:
                     class_num = i
-                label += f'{class_num} {np.round(self.calibration_coords[i][0], 6)} {np.round(self.calibration_coords[i][1], 6)} 0.025 0.025\n'
+                label += f'{class_num} {np.round(calibration_coords[i][0], 6)} {np.round(calibration_coords[i][1], 6)} 0.025 0.025\n'
 
         with open(label_path, 'w') as f:
             f.write(label)
 
         print(f'Saved image to {image_path}')
+        self.root.after(0, lambda: self.save_button.state(['!disabled']))
 
     def move_object(self, x, y):
         if self.selected == 'calibration':
             self.canvas.coords(self.canvas_calibration[self.selected_index], x - 3, y - 3, x + 3, y + 3)
-            self.video_processing.user_calibration[self.selected_index] = [x / self.display_size, y / self.display_size]
+            self.video_processing.command_queue.put(MoveCalibration(self.selected_index, x / self.display_size, y / self.display_size))
 
         else:
             self.canvas.coords(self.canvas_darts['ovals'][self.selected_index], x - 3, y - 3, x + 3, y + 3)
@@ -516,12 +613,17 @@ class GUI:
                 self.canvas.coords(self.canvas_darts['borders'][self.selected_index], self.canvas.bbox(self.canvas_darts['texts'][self.selected_index]))
 
             if self.display_type.get() == 'boardplane':
-                self.video_processing.dart_coords_in_visit[self.selected_index] = [x / self.display_size, y / self.display_size]
+                self.video_processing.command_queue.put(MoveDart(self.selected_index, x / self.display_size, y / self.display_size))
             elif self.display_type.get() == 'imageplane':
                 # as the coords are stored in the boardplane, need to convert them
                 coords = np.array([[x / self.display_size, y / self.display_size]])
                 transformed_coords = self.predict.transform_to_boardplane(self.H_matrix[0], coords, self.crop_size)
-                self.video_processing.dart_coords_in_visit[self.selected_index] = [transformed_coords[0, 0], transformed_coords[0, 1]]
+                self.video_processing.command_queue.put(MoveDart(self.selected_index, transformed_coords[0, 0], transformed_coords[0, 1]))
+
+    def _add_dart(self):
+        snap = self.video_processing.snapshot_box.read()
+        if snap is not None and len(snap.dart_coords_in_visit) < 3:
+            self.video_processing.command_queue.put(AddDart())
 
     def on_click(self, event):
         selected = self.canvas.find_overlapping(event.x - 5, event.y - 5, event.x + 5, event.y + 5)
@@ -539,10 +641,10 @@ class GUI:
 
     def delete_object(self, event):
         if self.selected == 'calibration':
-            self.video_processing.user_calibration[self.selected_index] = -np.ones(2)
+            self.video_processing.command_queue.put(DeleteCalibration(self.selected_index))
             self.selected_index = None
         else:
-            self.video_processing.dart_coords_in_visit.pop(self.selected_index)
+            self.video_processing.command_queue.put(DeleteDart(self.selected_index))
             self.selected_index = None
 
     def on_arrow_key(self, event):
@@ -572,8 +674,8 @@ class GUI:
             x, y = event.x, event.y
             self.move_object(x, y)
 
-    def update_scoreboard(self, score, remaining, fps):
-        darts = [dart for dart in self.video_processing.darts_in_visit if dart != '']
+    def update_scoreboard(self, darts_in_visit, score, remaining, fps):
+        darts = [dart for dart in darts_in_visit if dart != '']
         if len(darts) == 0:
             self.visit_label.configure(text=f'')
         else:
@@ -596,8 +698,18 @@ class GUI:
             self.score_labels[i].configure(text=score, font=font_)
             self.avg_labels[i].configure(text=int(np.round(self.scorer.averages[i])), font=font_)
 
-    def _display_graphics(self, result, H_matrix, crop_start, crop_size, calibration_coords, dart_coords, score, remaining, fps):
-        transformed_dart_coords = np.array(self.video_processing.dart_coords_in_visit)
+    def _render(self, snap):
+        # while connecting/waiting for calibration the worker publishes a
+        # placeholder snapshot with no homography yet - nothing to draw,
+        # same as the pre-redesign loop simply not updating the canvas here
+        if snap.H_matrix is None:
+            return
+
+        result, H_matrix, crop_start, crop_size = snap.result, snap.H_matrix, snap.crop_start, snap.crop_size
+        calibration_coords, dart_coords = snap.calibration_coords, snap.dart_coords
+        score, remaining, fps = snap.score, snap.remaining, snap.fps
+
+        transformed_dart_coords = np.array(snap.dart_coords_in_visit)
         self.H_matrix = H_matrix
         self.crop_size = crop_size
         self.calibration_coords = calibration_coords
@@ -647,7 +759,7 @@ class GUI:
 
                 if self.display_type.get() != 'live' and self.display_labels.get():
                     # add text to canvas
-                    score_text = self.canvas.create_text(x - 10, y + 15, text=self.video_processing.darts_in_visit[i], fill="black", font=self.graphics_font, anchor="w")
+                    score_text = self.canvas.create_text(x - 10, y + 15, text=snap.darts_in_visit[i], fill="black", font=self.graphics_font, anchor="w")
                     border = self.canvas.create_rectangle(self.canvas.bbox(score_text), fill=self.dart_colours[i])
                     self.canvas.tag_lower(score_text, self.canvas_darts['ovals'][0])  # keeps all ovals on top
                     self.canvas.tag_lower(border, score_text)  # keeps text on top of border
@@ -680,9 +792,7 @@ class GUI:
                         border = self.canvas.create_rectangle(self.canvas.bbox(conf_text), fill=colour)
                         self.canvas.tag_lower(border, conf_text)
 
-        self.update_scoreboard(score, remaining, fps)
-
-        self.root.update()
+        self.update_scoreboard(snap.darts_in_visit, score, remaining, fps)
 
 
 if __name__ == '__main__':

@@ -1,8 +1,7 @@
 import numpy as np
-import pyttsx3
 
 class GameLogic:
-    def __init__(self, ruleset, player_names = ['Player 1', 'Player 2'], x01=501, num_legs=1, call_scores=True):
+    def __init__(self, ruleset, player_names = ['Player 1', 'Player 2'], x01=501, num_legs=1, call_scores=True, speak=None):
         self.ruleset = ruleset
         self.x01 = x01
         self.num_legs = num_legs
@@ -17,13 +16,12 @@ class GameLogic:
         self.averages = np.zeros(self.num_players)
 
         self.call_scores = call_scores
-        if self.call_scores:
-            self.text_to_speech = pyttsx3.init()
+        self.speak = speak if call_scores else None  # callable(str) -> None, must not block
+        self.game_over = False
 
     def read_score(self, score):
-        if self.call_scores:
-            self.text_to_speech.say(str(score))
-            self.text_to_speech.runAndWait()
+        if self.speak:
+            self.speak(str(score))
 
     def get_score_for_dart(self, dart):
         if dart == 'DB':
@@ -75,15 +73,13 @@ class GameLogic:
             self.scores = [self.x01] * self.num_players
             self.starting_player = (self.starting_player + 1) % self.num_players
             if max(self.leg_scores) == self.num_legs:
-                if self.call_scores:
-                    self.text_to_speech.say("Game shot, and the match.")
-                    self.text_to_speech.runAndWait()
-                exit(0)
+                if self.speak:
+                    self.speak("Game shot, and the match.")
+                self.game_over = True
             else:
                 self.current_player = self.starting_player
-                if self.call_scores:
-                    self.text_to_speech.say(f"Game shot. {self.player_names[self.starting_player]} to throw in leg {sum(self.leg_scores)+1}.")
-                    self.text_to_speech.runAndWait()
+                if self.speak:
+                    self.speak(f"Game shot. {self.player_names[self.starting_player]} to throw in leg {sum(self.leg_scores)+1}.")
 
         else:
             if self.scores[self.current_player] <= 1: # bust

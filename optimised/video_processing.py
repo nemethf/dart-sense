@@ -17,10 +17,68 @@ coordinates - no resolution/crop_start adjustment step is needed.
 from get_scores import GetScores
 from onnx_yolo import OnnxYolo
 
+from collections import namedtuple
+from dataclasses import dataclass
+
 import numpy as np
 import cv2
+import queue
 import threading
 import time
+
+
+# Correction commands sent from the GUI thread to the worker thread, applied
+# by _drain_commands() at the top of each loop iteration so a whole
+# iteration's scoring logic always sees a consistent, single-threaded view.
+MoveCalibration = namedtuple('MoveCalibration', ['index', 'x', 'y'])
+DeleteCalibration = namedtuple('DeleteCalibration', ['index'])
+MoveDart = namedtuple('MoveDart', ['index', 'x', 'y'])
+AddDart = namedtuple('AddDart', [])
+DeleteDart = namedtuple('DeleteDart', ['index'])
+CommitScoreNow = namedtuple('CommitScoreNow', [])
+
+
+@dataclass
+class FrameResult:
+    """Snapshot of one processed frame, published by the worker thread and
+    read by the Tk thread's render loop. Carries copies of any state the
+    worker keeps mutating on subsequent iterations, so the GUI never renders
+    a half-mutated array. Constructed with keyword arguments only (see the
+    three call sites in _run) since positional args would be too easy to
+    transpose given how many same-typed fields sit next to each other."""
+
+    result: object
+    H_matrix: object
+    crop_start: object
+    crop_size: object
+    calibration_coords: object
+    dart_coords: object
+    score: object
+    remaining: object
+    fps: float
+    darts_in_visit: list
+    dart_coords_in_visit: list
+    status: str
+    game_over: bool
+    frame_id: int
+
+
+class _SnapshotBox:
+    """Lock-protected single-slot box: the worker always overwrites, the GUI
+    thread always reads whatever is freshest. Mirrors _FrameGrabber's
+    always-freshest pattern for the worker-to-GUI direction."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._snapshot = None
+
+    def publish(self, snapshot):
+        with self._lock:
+            self._snapshot = snapshot
+
+    def read(self):
+        with self._lock:
+            return self._snapshot
 
 
 class _FrameGrabber:
@@ -80,6 +138,11 @@ class VideoProcessing:
         self.max_fps = max_fps  # None/0 = pull frames as fast as the source provides them
         self.crop_rect = None  # (x0, y0, size) in source-frame pixels; None = centre square crop
 
+        self.snapshot_box = _SnapshotBox()  # worker -> GUI: latest FrameResult
+        self.command_queue = queue.Queue()  # GUI -> worker: correction commands
+        self.game_over = False
+        self._thread = None
+
     def _distance(self, coord1, coord2):
         return np.sqrt(np.sum((coord1 - coord2) ** 2))
 
@@ -111,6 +174,32 @@ class VideoProcessing:
         self.wait_for_dart_removal = False
         self.pred_queue = -np.ones((5, 3, 2))
         self.pred_queue_count = 0
+
+    def _drain_commands(self):
+        """Apply every pending GUI correction command, in order. Called once
+        at the top of each loop iteration so the rest of the iteration sees a
+        consistent, single-threaded view of dart_coords_in_visit/user_calibration."""
+        while True:
+            try:
+                command = self.command_queue.get_nowait()
+            except queue.Empty:
+                break
+
+            if isinstance(command, MoveCalibration):
+                self.user_calibration[command.index] = [command.x, command.y]
+            elif isinstance(command, DeleteCalibration):
+                self.user_calibration[command.index] = -np.ones(2)
+            elif isinstance(command, MoveDart):
+                if command.index < len(self.dart_coords_in_visit):
+                    self.dart_coords_in_visit[command.index] = [command.x, command.y]
+            elif isinstance(command, AddDart):
+                if len(self.dart_coords_in_visit) < 3:
+                    self.dart_coords_in_visit.append([0.5, 0.5])
+            elif isinstance(command, DeleteDart):
+                if command.index < len(self.dart_coords_in_visit):
+                    self.dart_coords_in_visit.pop(command.index)
+            elif isinstance(command, CommitScoreNow):
+                self.wait_for_dart_removal = True
 
     def _square_crop(self, frame):
         h, w = frame.shape[:2]
@@ -164,20 +253,44 @@ class VideoProcessing:
                             break
                         self.dart_coords_in_visit.append(best_pred)
 
-    def start(self, GUI, source, scorer, resolution=None):
+    def start(self, source, scorer, speaker=None):
+        """Spawn the capture/inference/scoring loop on a background thread.
+        Returns immediately - never blocks the caller (e.g. the Tk thread).
+        game_over is reset here (not in _run) so a stop() called right after
+        start() can't be clobbered by _run's own startup reset - the worker
+        thread may not have run any of _run yet by the time stop() runs."""
+        self.speaker = speaker
+        self.game_over = False
+        self._thread = threading.Thread(target=self._run, args=(source, scorer), daemon=True)
+        self._thread.start()
+
+    def request_stop(self):
+        """Signal the worker to stop, without waiting for it to exit. Safe
+        to call from the Tk thread - never blocks."""
+        self.game_over = True
+
+    def stop(self, timeout=2.0):
+        """Signal the worker to stop and block until it exits (or timeout).
+        Only call this from a thread that can afford to wait - use
+        request_stop() from the Tk thread instead."""
+        self.request_stop()
+        if self._thread is not None:
+            self._thread.join(timeout=timeout)
+
+    def _run(self, source, scorer):
         self.scorer = scorer
         self.num_corrections = 0
 
         self.dart_coords_in_visit, self.darts_in_visit = [], [''] * 3
         self.user_calibration = -np.ones((6, 2))
         self.wait_for_dart_removal = False
-        self.game_over = False
 
         self.pred_queue = -np.ones((5, 3, 2))  # implement FIFO queue to store the last 5 frames' predictions
         self.pred_queue_count = 0
         repeat_threshold = 3  # threshold number of frames to commit a dart
 
         prev_frame_time = 0
+        frame_id = 0
 
         calibrated = False  # becomes True once >= 4 of 6 markers are found in a frame
         last_wait_log = 0.0
@@ -187,12 +300,18 @@ class VideoProcessing:
         last_frame_time = 0.0
 
         print(f'Connecting to video source: {source}')
+        self.snapshot_box.publish(FrameResult(
+            result=None, H_matrix=None, crop_start=None, crop_size=None, calibration_coords=None, dart_coords=None,
+            score=0, remaining=0, fps=0.0, darts_in_visit=[''] * 3, dart_coords_in_visit=[],
+            status='connecting', game_over=False, frame_id=frame_id))
         cap = cv2.VideoCapture(0 if source == 'webcam' else f'http://{source}/video')
         grabber = _FrameGrabber(cap)
         last_frame_id = -1
         print(f'Waiting for calibration (confidence threshold: {self.predict.calibration_conf})...')
 
         while True:
+            self._drain_commands()
+
             if self.game_over:
                 break
 
@@ -228,6 +347,12 @@ class VideoProcessing:
                 if now - last_wait_log >= wait_log_interval:
                     print(f'Waiting for calibration: {n_markers_found}/6 markers detected (need at least 4)')
                     last_wait_log = now
+                frame_id += 1
+                self.snapshot_box.publish(FrameResult(
+                    result=result, H_matrix=None, crop_start=crop_start, crop_size=crop_size,
+                    calibration_coords=calibration_coords, dart_coords=dart_coords,
+                    score=0, remaining=0, fps=0.0, darts_in_visit=list(self.darts_in_visit), dart_coords_in_visit=list(self.dart_coords_in_visit),
+                    status='waiting_calibration', game_over=False, frame_id=frame_id))
                 continue
             elif not calibrated:
                 print(f'Calibration acquired: {n_markers_found}/6 markers detected - starting scoring')
@@ -246,11 +371,20 @@ class VideoProcessing:
 
             score, remaining = self._assess_visit(self.darts_in_visit)
 
+            if self.scorer.game_over:
+                self.game_over = True
+
             new_frame_time = time.time()
             fps = round(1 / (new_frame_time - prev_frame_time), 1) if prev_frame_time else 0.0
             prev_frame_time = new_frame_time
 
-            GUI._display_graphics(result, H_matrix, crop_start, crop_size, calibration_coords, dart_coords, score, remaining, fps)
+            status = 'speaking' if (self.speaker and self.speaker.is_busy()) else 'scoring'
+            frame_id += 1
+            self.snapshot_box.publish(FrameResult(
+                result=result, H_matrix=H_matrix, crop_start=crop_start, crop_size=crop_size,
+                calibration_coords=calibration_coords, dart_coords=dart_coords,
+                score=score, remaining=remaining, fps=fps, darts_in_visit=list(self.darts_in_visit), dart_coords_in_visit=list(self.dart_coords_in_visit),
+                status='game_over' if self.game_over else status, game_over=self.game_over, frame_id=frame_id))
 
         grabber.stop()
         cap.release()
